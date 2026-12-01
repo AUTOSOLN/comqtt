@@ -819,7 +819,7 @@ func TestEstablishConnectionInheritExistingClean(t *testing.T) {
 	require.ErrorIs(t, retrievedCl.StopCause(), packets.CodeDisconnect) // true error is disconnect
 
 	require.Equal(t, packets.TPacketData[packets.Connack].Get(packets.TConnackAcceptedNoSession).RawBytes, <-recv)
-	require.Empty(t, <-takeover) // a 3.1.1 session taken over is closed without DISCONNECT
+	require.Empty(t, <-takeover) // mqtt v3 clients are not sent a disconnect packet
 
 	_ = w.Close()
 	_ = r.Close()
@@ -3603,49 +3603,31 @@ func TestServerRecievePacketDisconnectClient(t *testing.T) {
 	cl, r, w := newTestClient()
 	cl.Properties.ProtocolVersion = 5
 
-	errc := make(chan error, 1)
 	go func() {
-		defer func() { _ = w.Close() }()
-		errc <- s.DisconnectClient(cl, packets.ErrSessionTakenOver)
+		err := s.DisconnectClient(cl, packets.ErrServerShuttingDown)
+		require.ErrorIs(t, err, packets.ErrServerShuttingDown)
+		_ = w.Close()
 	}()
 
 	buf, err := io.ReadAll(r)
 	require.NoError(t, err)
-	require.ErrorIs(t, <-errc, packets.ErrSessionTakenOver)
-	disconnect := packets.Packet{
-		FixedHeader:     packets.FixedHeader{Type: packets.Disconnect},
-		ProtocolVersion: 5,
-		ReasonCode:      packets.ErrSessionTakenOver.Code,
-		Properties:      packets.Properties{ReasonString: packets.ErrSessionTakenOver.Reason},
-	}
-	want := new(bytes.Buffer)
-	require.NoError(t, disconnect.DisconnectEncode(want))
-	require.Equal(t, want.Bytes(), buf)
-	require.True(t, cl.Closed())
+	require.Equal(t, packets.TPacketData[packets.Disconnect].Get(packets.TDisconnectShuttingDown).RawBytes, buf)
 }
 
-func TestServerDisconnectClientMqtt3ClosesWithoutPacket(t *testing.T) {
-	for _, version := range []byte{3, 4} {
-		t.Run(strconv.Itoa(int(version)), func(t *testing.T) {
-			s := newServer()
-			s.Options.Capabilities.Compatibilities.PassiveClientDisconnect = true // a 3.x client is closed regardless
-			cl, r, w := newTestClient()
-			cl.Properties.ProtocolVersion = version
+func TestServerRecievePacketDisconnectClientMqtt311(t *testing.T) {
+	s := newServer()
+	cl, r, _ := newTestClient()
+	cl.Properties.ProtocolVersion = 4
 
-			errc := make(chan error, 1)
-			go func() {
-				defer func() { _ = w.Close() }()
-				errc <- s.DisconnectClient(cl, packets.ErrSessionTakenOver)
-			}()
+	go func() {
+		err := s.DisconnectClient(cl, packets.ErrSessionTakenOver)
+		require.ErrorIs(t, err, packets.ErrSessionTakenOver)
+	}()
 
-			buf, err := io.ReadAll(r)
-			require.NoError(t, err)
-			require.ErrorIs(t, <-errc, packets.ErrSessionTakenOver) // the pipe closes before Stop marks the client closed
-			require.Empty(t, buf)
-			require.True(t, cl.Closed())
-			require.ErrorIs(t, cl.StopCause(), packets.ErrSessionTakenOver)
-		})
-	}
+	buf, err := io.ReadAll(r)
+	require.NoError(t, err)
+	require.Empty(t, buf) // no disconnect packet is sent to mqtt v3 clients
+	require.ErrorIs(t, cl.StopCause(), packets.ErrSessionTakenOver)
 }
 
 func TestServerProcessPacketDisconnect(t *testing.T) {

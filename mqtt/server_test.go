@@ -6,6 +6,7 @@ package mqtt
 
 import (
 	"bytes"
+	"encoding/base64"
 	"encoding/binary"
 	"io"
 	"log/slog"
@@ -3577,6 +3578,99 @@ func TestServerReceivePacketError(t *testing.T) {
 	err := s.receivePacket(cl, *packets.TPacketData[packets.Unsubscribe].Get(packets.TUnsubscribeSpecQosMustPacketID).Packet)
 	require.Error(t, err)
 	require.ErrorIs(t, err, packets.ErrProtocolViolationNoPacketID)
+}
+
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+// A refused MQTT 3.1.1 QoS 1 publish must still be logged and the client
+// disconnected, but the payload must not reach the log.
+func TestServerReceivePacket_RefusedPublishV311_LogsWithoutPayload(t *testing.T) {
+	logs := new(syncBuffer)
+	cc := *DefaultServerCapabilities
+	s := New(&Options{
+		Logger:       slog.New(slog.NewJSONHandler(logs, nil)),
+		Capabilities: &cc,
+	})
+	_ = s.AddHook(new(DenyHook), nil)
+
+	cl, r, w := newTestClient()
+	cl.Properties.ProtocolVersion = 4
+	s.Clients.Add(cl)
+
+	const marker = "BB826-REFUSED-PAYLOAD-MARKER"
+	pk := *packets.TPacketData[packets.Publish].Get(packets.TPublishQos1).Packet
+	pk.Payload = []byte(marker)
+
+	var recvErr error
+	wg := sync.WaitGroup{}
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		recvErr = s.receivePacket(cl, pk)
+		_ = w.Close()
+	}()
+
+	_, err := io.ReadAll(r)
+	require.NoError(t, err)
+	wg.Wait()
+
+	require.ErrorIs(t, recvErr, packets.ErrNotAuthorized)
+	require.True(t, cl.Closed())
+
+	out := logs.String()
+	require.Contains(t, out, "error processing packet")
+	require.Contains(t, out, packets.ErrNotAuthorized.Reason)
+	require.Contains(t, out, `"topic":"`+pk.TopicName+`"`)
+	require.Contains(t, out, `"payloadBytes":`+strconv.Itoa(len(marker)))
+	require.NotContains(t, out, marker)
+	require.NotContains(t, out, base64.StdEncoding.EncodeToString([]byte(marker)))
+}
+
+// A second CONNECT on an open connection must not log the password,
+// will payload or authentication data.
+func TestServerReceivePacket_SecondConnect_LogsWithoutPassword(t *testing.T) {
+	logs := new(syncBuffer)
+	s := newServer()
+	s.Log = slog.New(slog.NewJSONHandler(logs, nil))
+
+	cl, _, _ := newTestClient()
+	cl.Properties.ProtocolVersion = 4
+
+	const (
+		password = "BB826-PASSWORD-MARKER"
+		will     = "BB826-WILL-MARKER"
+		auth     = "BB826-AUTH-MARKER"
+	)
+	pk := *packets.TPacketData[packets.Connect].Get(packets.TConnectUserPass).Packet
+	pk.Connect.Password = []byte(password)
+	pk.Connect.WillPayload = []byte(will)
+	pk.Properties.AuthenticationData = []byte(auth)
+
+	err := s.receivePacket(cl, pk)
+	require.ErrorIs(t, err, packets.ErrProtocolViolationSecondConnect)
+
+	out := logs.String()
+	require.Contains(t, out, "error processing packet")
+	require.Contains(t, out, `"passwordFlag":true`)
+	for _, secret := range []string{password, will, auth} {
+		require.NotContains(t, out, secret)
+		require.NotContains(t, out, base64.StdEncoding.EncodeToString([]byte(secret)))
+	}
 }
 
 func TestServerRecievePacketDisconnectClientZeroNonZero(t *testing.T) {

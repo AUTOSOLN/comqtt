@@ -60,6 +60,7 @@ const (
 	StoredSubscriptionsByCid
 	StoredInflightMessagesByCid
 	StoredRetainedMessageByTopic
+	OnDeliveryACLCheck
 )
 
 var (
@@ -79,6 +80,7 @@ type Hook interface {
 	OnStopped()
 	OnConnectAuthenticate(cl *Client, pk packets.Packet) bool
 	OnACLCheck(cl *Client, topic string, write bool) bool
+	OnDeliveryACLCheck(cl *Client, topic string) bool
 	OnSysInfoTick(*system.Info)
 	OnConnect(cl *Client, pk packets.Packet) error
 	OnSessionEstablish(cl *Client, pk packets.Packet)
@@ -912,6 +914,30 @@ func (h *Hooks) OnACLCheck(cl *Client, topic string, write bool) bool {
 	return false
 }
 
+// OnDeliveryACLCheck is called before a published message is delivered to a
+// subscriber, so a hook can tell a delivery check from a subscribe check. A hook
+// that doesn't provide it is asked OnACLCheck(cl, topic, false) instead.
+func (h *Hooks) OnDeliveryACLCheck(cl *Client, topic string) bool {
+	if h.halting.Load() {
+		return false
+	}
+
+	for _, hook := range h.GetAll() {
+		switch {
+		case hook.Provides(OnDeliveryACLCheck):
+			if hook.OnDeliveryACLCheck(cl, topic) {
+				return true
+			}
+		case hook.Provides(OnACLCheck):
+			if hook.OnACLCheck(cl, topic, false) {
+				return true
+			}
+		}
+	}
+
+	return false
+}
+
 // HookBase provides a set of default methods for each hook. It should be embedded in
 // all hooks.
 type HookBase struct {
@@ -965,6 +991,11 @@ func (h *HookBase) OnConnectAuthenticate(cl *Client, pk packets.Packet) bool {
 
 // OnACLCheck is called when a user attempts to subscribe or publish to a topic.
 func (h *HookBase) OnACLCheck(cl *Client, topic string, write bool) bool {
+	return false
+}
+
+// OnDeliveryACLCheck is called before a message is delivered to a subscriber.
+func (h *HookBase) OnDeliveryACLCheck(cl *Client, topic string) bool {
 	return false
 }
 

@@ -66,6 +66,51 @@ func (h *modifiedHookBase) OnACLCheck(cl *Client, topic string, write bool) bool
 	return true
 }
 
+func (h *modifiedHookBase) OnDeliveryACLCheck(cl *Client, topic string) bool {
+	return true
+}
+
+// deliveryAllowingHook provides both ACL hooks; OnACLCheck denies, so a delivery
+// is allowed only if the dispatcher asks OnDeliveryACLCheck.
+type deliveryAllowingHook struct {
+	HookBase
+	aclCheckCalled      bool
+	deliveryCheckCalled bool
+}
+
+func (h *deliveryAllowingHook) Provides(b byte) bool {
+	return b == OnACLCheck || b == OnDeliveryACLCheck
+}
+
+func (h *deliveryAllowingHook) OnACLCheck(cl *Client, topic string, write bool) bool {
+	h.aclCheckCalled = true
+	return false
+}
+
+func (h *deliveryAllowingHook) OnDeliveryACLCheck(cl *Client, topic string) bool {
+	h.deliveryCheckCalled = true
+	return true
+}
+
+// aclCheckOnlyHook provides only OnACLCheck, like hooks written before
+// OnDeliveryACLCheck existed.
+type aclCheckOnlyHook struct {
+	HookBase
+	allow    bool
+	called   bool
+	gotWrite bool
+}
+
+func (h *aclCheckOnlyHook) Provides(b byte) bool {
+	return b == OnACLCheck
+}
+
+func (h *aclCheckOnlyHook) OnACLCheck(cl *Client, topic string, write bool) bool {
+	h.called = true
+	h.gotWrite = write
+	return h.allow
+}
+
 func (h *modifiedHookBase) OnPublish(cl *Client, pk packets.Packet) (packets.Packet, error) {
 	if h.fail {
 		if h.err != nil {
@@ -286,6 +331,43 @@ func TestHooksOnACLCheck(t *testing.T) {
 
 	ok = h.OnACLCheck(new(Client), "a/b/c", true)
 	require.True(t, ok)
+}
+
+func TestHooksOnDeliveryACLCheck_NoHooks_Denies(t *testing.T) {
+	h := new(Hooks)
+	require.False(t, h.OnDeliveryACLCheck(new(Client), "a/b/c"))
+}
+
+func TestHooksOnDeliveryACLCheck_ProvidesDelivery_UsesIt(t *testing.T) {
+	h := new(Hooks)
+	hook := new(deliveryAllowingHook)
+	require.NoError(t, h.Add(hook, nil))
+
+	require.True(t, h.OnDeliveryACLCheck(new(Client), "a/b/c"))
+	require.True(t, hook.deliveryCheckCalled)
+	require.False(t, hook.aclCheckCalled)
+}
+
+func TestHooksOnDeliveryACLCheck_OnlyACLCheck_FallsBack(t *testing.T) {
+	for _, allow := range []bool{true, false} {
+		t.Run("allow="+strconv.FormatBool(allow), func(t *testing.T) {
+			h := new(Hooks)
+			hook := &aclCheckOnlyHook{allow: allow}
+			require.NoError(t, h.Add(hook, nil))
+
+			require.Equal(t, allow, h.OnDeliveryACLCheck(new(Client), "a/b/c"))
+			require.True(t, hook.called)
+			require.False(t, hook.gotWrite)
+		})
+	}
+}
+
+func TestHooksOnDeliveryACLCheck_Halting_Denies(t *testing.T) {
+	h := new(Hooks)
+	require.NoError(t, h.Add(new(modifiedHookBase), nil))
+	h.halting.Store(true)
+
+	require.False(t, h.OnDeliveryACLCheck(new(Client), "a/b/c"))
 }
 
 func TestHooksOnSubscribe(t *testing.T) {
@@ -595,6 +677,11 @@ func TestHookBaseOnACLCheck(t *testing.T) {
 	h := new(HookBase)
 	v := h.OnACLCheck(new(Client), "topic", true)
 	require.False(t, v)
+}
+
+func TestHookBaseOnDeliveryACLCheck(t *testing.T) {
+	h := new(HookBase)
+	require.False(t, h.OnDeliveryACLCheck(new(Client), "topic"))
 }
 
 func TestHookBaseOnConnect(t *testing.T) {

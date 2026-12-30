@@ -5,8 +5,10 @@
 package mqtt
 
 import (
+	"runtime"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 	"github.com/wind-c/comqtt/v2/mqtt/packets"
@@ -196,4 +198,39 @@ func TestNextImmediate(t *testing.T) {
 
 	_, ok = cl.State.Inflight.NextImmediate()
 	require.False(t, ok)
+}
+
+// NextImmediate must not take the Inflight read lock twice. If a
+// writer queues between the two RLocks, reader and writer deadlock.
+func TestNextImmediateConcurrentSet(t *testing.T) {
+	inf := NewInflights()
+	inf.Set(packets.Packet{PacketID: 1, Created: 1, Expiry: -1})
+
+	stop := make(chan struct{})
+	defer close(stop)
+	go func() { // publisher side: Inflight.Set takes the write lock
+		for id := uint16(2); ; id = 2 + (id-1)%5 {
+			select {
+			case <-stop:
+				return
+			default:
+				inf.Set(packets.Packet{PacketID: id, Created: int64(id), Expiry: -1})
+				runtime.Gosched()
+			}
+		}
+	}()
+
+	done := make(chan struct{})
+	go func() { // subscriber ack side: drains the queued packets
+		defer close(done)
+		for n := 0; n < 10_000; n++ {
+			inf.NextImmediate()
+		}
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("deadlock: NextImmediate blocked against a concurrent Set")
+	}
 }

@@ -74,7 +74,11 @@ func (i *Inflight) Clone() *Inflight {
 func (i *Inflight) GetAll(immediate bool) []packets.Packet {
 	i.RLock()
 	defer i.RUnlock()
+	return i.getAllNoLock(immediate)
+}
 
+// getAllNoLock returns all the inflight messages without locking.
+func (i *Inflight) getAllNoLock(immediate bool) []packets.Packet {
 	m := []packets.Packet{}
 	for _, v := range i.internal {
 		if !immediate || (immediate && v.Expiry < 0) {
@@ -96,7 +100,7 @@ func (i *Inflight) NextImmediate() (packets.Packet, bool) {
 	i.RLock()
 	defer i.RUnlock()
 
-	m := i.GetAll(true)
+	m := i.getAllNoLock(true)
 	if len(m) > 0 {
 		return m[0], true
 	}

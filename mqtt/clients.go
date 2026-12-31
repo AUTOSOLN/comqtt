@@ -29,6 +29,7 @@ const (
 
 // oversizeDiscardTimeout is how long to spend reading and dropping an oversize packet before the close.
 var oversizeDiscardTimeout = 2 * time.Second
+var connectPacketReadTimeout = 10 * time.Second
 
 // Client session inheritance way
 const (
@@ -420,6 +421,14 @@ func (cl *Client) discardPacket(n int) {
 
 	_ = cl.Net.Conn.SetReadDeadline(time.Now().Add(oversizeDiscardTimeout))
 	_, _ = io.CopyN(io.Discard, cl.Net.bconn, int64(n))
+}
+
+// se timeout for reading the CONNECT packet to prevent slowloris attacks.
+// If the client doesn't send a CONNECT packet within the timeout, the connection will be closed.
+func (cl *Client) setConnectPacketTimeout() {
+	if cl.Net.Conn != nil {
+		_ = cl.Net.Conn.SetReadDeadline(time.Now().Add(connectPacketReadTimeout))
+	}
 }
 
 // Stop instructs the client to shut down all processing goroutines and disconnect.
